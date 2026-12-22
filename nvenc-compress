@@ -33,7 +33,8 @@ die()   { error "$@"; exit 1; }
 
 # Floating point via awk; result printed with the given format.
 calc() { awk -v f="$1" "BEGIN { printf f, ($2) }"; }
-mb()   { calc '%.2f' "$1 / 1048576"; }   # bytes -> MB string
+UNIT_BYTES=1000000 UNIT=MB   # set from the target argument; MB = 10^6, MiB = 2^20
+mb()   { calc '%.2f' "$1 / $UNIT_BYTES"; }   # bytes -> size string in UNIT
 
 fmt_time() { # seconds -> m:ss or h:mm:ss
     local s=$1
@@ -48,7 +49,7 @@ usage() {
     cat >&2 <<EOF
 ${BOLD}nvenc-compress${RESET} $VERSION: compress a video to a maximum size with NVIDIA NVENC
 
-Usage: ${0##*/} [options] <input_video> <target_size_mb>
+Usage: ${0##*/} [options] <input_video> <target_size>
 
 Options:
   -o FILE     Output file (default: <input>_<size>MB.<ext>; webm/avi/... become .mkv)
@@ -62,7 +63,8 @@ Options:
   -y          Overwrite the output file if it exists
   -h          Show this help
 
-Sizes are in MiB (1 MB = 1024 * 1024 bytes).
+The target is in MB (1,000,000 bytes) by default, as most upload limits are.
+Add MiB for 1024 * 1024 bytes: 50, 50MB, 49.5MiB.
 Example: ${0##*/} -a 128k movie.mkv 50
 EOF
     exit "${1:-1}"
@@ -100,11 +102,17 @@ shift $((OPTIND - 1))
 (($# == 2)) || usage
 
 INPUT_FILE=$1
-TARGET_MB=$2
+TARGET_ARG=$2
 
 is_number() { [[ $1 =~ ^[0-9]+([.][0-9]+)?$ ]]; }
-is_number "$TARGET_MB" && (($(calc '%d' "$TARGET_MB > 0"))) ||
-    die "Target size must be a positive number of MB, got '$TARGET_MB'."
+if [[ $TARGET_ARG =~ ^([0-9]+([.][0-9]+)?)[[:space:]]*([mM][iI]?[bB]?)?$ ]]; then
+    TARGET_MB=${BASH_REMATCH[1]}
+    if [[ ${BASH_REMATCH[3],,} == mi* ]]; then
+        UNIT_BYTES=1048576 UNIT=MiB
+    fi
+fi
+[[ -n ${TARGET_MB:-} ]] && (($(calc '%d' "$TARGET_MB > 0"))) ||
+    die "Target size must be a positive size like 50, 50MB or 50MiB, got '$TARGET_ARG'."
 [[ $MAX_ATTEMPTS =~ ^[1-9][0-9]*$ ]] || die "-n must be a positive integer."
 is_number "$TOLERANCE_PCT" && (($(calc '%d' "$TOLERANCE_PCT < 50"))) ||
     die "-t must be a number below 50."
@@ -202,7 +210,7 @@ if [[ -z $OUTPUT_FILE ]]; then
         mp4 | m4v | mov | mkv) out_ext=$input_ext ;;
         *) out_ext=mkv ;;   # webm, avi, flv, wmv...: cannot hold the NVENC codecs well
     esac
-    OUTPUT_FILE="${input_base}_${TARGET_MB}MB.${out_ext}"
+    OUTPUT_FILE="${input_base}_${TARGET_MB}${UNIT}.${out_ext}"
 fi
 out_ext=${OUTPUT_FILE##*.}
 out_ext=${out_ext,,}
@@ -230,7 +238,7 @@ fi
 [[ $SRC_PIX_FMT =~ (p10|p12|p16) && $ENCODER == h264_nvenc ]] &&
     warn "10-bit source with H.264: converting to 8-bit."
 
-TARGET_BYTES=$(calc '%.0f' "$TARGET_MB * 1048576")
+TARGET_BYTES=$(calc '%.0f' "$TARGET_MB * $UNIT_BYTES")
 ORIGINAL_BYTES=$(stat -c%s -- "$INPUT_FILE")
 LOWER_BYTES=$(calc '%.0f' "$TARGET_BYTES * (1 - $TOLERANCE_PCT / 100)")
 # Aim a little below the target, inside the accepted band.
@@ -243,7 +251,7 @@ printf '  Video:     %s %sx%s %s, %s\n' "$SRC_CODEC" "$SRC_W" "$SRC_H" "$SRC_PIX
     "$(fmt_time $((DURATION_MS / 1000)))" >&2
 printf '  Encoder:   %s (preset %s, %s)\n' "$ENCODER" "$PRESET" \
     "$($HW_DECODE && echo 'GPU decode' || echo 'CPU decode')" >&2
-printf '  Size:      %s MB -> max %s MB (accepting %s-%s MB)\n' "$(mb "$ORIGINAL_BYTES")" "$TARGET_MB" \
+printf '  Size:      %s '"$UNIT"' -> max %s '"$UNIT"' (accepting %s-%s '"$UNIT"')\n' "$(mb "$ORIGINAL_BYTES")" "$TARGET_MB" \
     "$(mb "$LOWER_BYTES")" "$(mb "$TARGET_BYTES")" >&2
 
 if ((ORIGINAL_BYTES <= TARGET_BYTES)) && ! $FORCE; then
@@ -261,12 +269,12 @@ if [[ -n $AUDIO_BITRATE ]]; then
 fi
 # Container overhead guess (the encode loop measures the real one).
 FIXED_BYTES=$(calc '%.0f' "$OTHER_BYTES * 1.01 + 65536")
-info "Other streams: $(mb "$OTHER_BYTES") MB"
+info "Other streams: $(mb "$OTHER_BYTES") $UNIT"
 
 VIDEO_BUDGET=$((AIM_BYTES - FIXED_BYTES))
 MIN_VIDEO_BPS=50000
 if ((VIDEO_BUDGET * 8000 / DURATION_MS < MIN_VIDEO_BPS)); then
-    error "The other streams ($(mb "$OTHER_BYTES") MB) leave too little room for the video at ${TARGET_MB} MB."
+    error "The other streams ($(mb "$OTHER_BYTES") $UNIT) leave too little room for the video at ${TARGET_MB} $UNIT."
     if [[ -z $AUDIO_BITRATE && $AUDIO_COUNT -gt 0 ]]; then
         info "Try re-encoding the audio, e.g.: ${0##*/} -a 96k ..."
     else
@@ -477,7 +485,7 @@ while ((attempt <= MAX_ATTEMPTS)); do
     if [[ -z $SMALLEST_FILE ]] || ((total < SMALLEST_SIZE)); then
         SMALLEST_FILE=$tmp SMALLEST_SIZE=$total
     fi
-    printf '  Result: %s MB (video %s MB + other %s MB), %s\n' "$(mb "$total")" "$(mb "$video")" \
+    printf '  Result: %s '"$UNIT"' (video %s '"$UNIT"' + other %s '"$UNIT"'), %s\n' "$(mb "$total")" "$(mb "$video")" \
         "$(mb "$fixed")" "$verdict" >&2
 
     if ((total <= TARGET_BYTES && total >= LOWER_BYTES)); then
@@ -529,7 +537,7 @@ mv -f -- "$final" "$OUTPUT_FILE" || die "Could not move the result to '$OUTPUT_F
 elapsed=$((SECONDS - START_TIME))
 printf '\n%s--- Done in %s ---%s\n' "$BOLD$CYAN" "$(fmt_time "$elapsed")" "$RESET" >&2
 printf '  Output:    %s\n' "$OUTPUT_FILE" >&2
-printf '  Size:      %s MB of max %s MB (%s%% of the original)\n' "$(mb "$final_size")" "$TARGET_MB" \
+printf '  Size:      %s '"$UNIT"' of max %s '"$UNIT"' (%s%% of the original)\n' "$(mb "$final_size")" "$TARGET_MB" \
     "$(calc '%.1f' "$final_size * 100 / $ORIGINAL_BYTES")" >&2
 if ((status == 2)); then
     warn "Every attempt was over the target; kept the smallest one. Try a larger -n, or -a to shrink the audio."

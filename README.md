@@ -37,7 +37,7 @@ chmod +x nvenc-compress
 ## Usage
 
 ```bash
-./nvenc-compress [options] <input_video> <target_size_mb>
+./nvenc-compress [options] <input_video> <target_size>
 ```
 
 | Option       | Meaning                                                                 |
@@ -52,12 +52,14 @@ chmod +x nvenc-compress
 | `-f`         | Encode even if the input is already under the target                    |
 | `-y`         | Overwrite the output file                                               |
 
-Sizes are in MiB (1 MB = 1024 × 1024 bytes).
+The target is in MB (1 MB = 1,000,000 bytes) by default, which is how most
+upload limits are counted, so the result fits under both interpretations.
+Add `MiB` for binary units (1 MiB = 1024 × 1024 bytes): `50`, `50MB`, `49.5MiB`.
 
 **Examples:**
 ```bash
 ./nvenc-compress my_video.mp4 50
-./nvenc-compress -a 96k -o small.mp4 lecture.mkv 25
+./nvenc-compress -a 96k -o small.mp4 lecture.mkv 25MiB
 ```
 
 Exit codes: `0` success, `1` error, `2` every attempt was over the target
