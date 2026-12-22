@@ -1,240 +1,539 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# shellcheck disable=SC2015,SC2329
+#
+# nvenc-compress: compress a video to a maximum file size with NVIDIA NVENC.
+#
+# The video stream is re-encoded with multipass VBR; every other stream
+# (audio, subtitles, extra video, attachments) is copied unless -a is given.
+# The size is hit with a closed loop: after each encode the real video stream
+# size and the real fixed overhead (other streams + container) of the output
+# are measured, and the next bitrate is solved from them (proportional for the
+# first correction, secant afterwards). The largest result under the target
+# is kept.
 
-# Script: nvenc-compress
-# Description: Compresses a video file to a target maximum size using NVIDIA GPU (NVENC) encoding.
-#              Preserves original audio without re-encoding.
-# Usage: ./nvenc-compress <input_video_file> <target_size_mb>
-# Example: ./nvenc-compress input.mp4 50
+set -uo pipefail
 
-# --- Color Functions ---
-# shellcheck disable=SC2034
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-MAGENTA='\033[0;35m'
-RESET='\033[0m'
-BOLD='\033[1m'
+VERSION=2.0.0
 
-cecho() {
-    # Usage: cecho COLOR "message"
-    echo -e "${!1}${2}${RESET}"
-}
+# --- Output helpers -----------------------------------------------------------
 
-info() {
-    cecho CYAN "[INFO] $1"
-}
-warn() {
-    cecho YELLOW "[WARN] $1"
-}
-error() {
-    cecho RED "[ERROR] $1"
-}
-highlight() {
-    cecho MAGENTA "$1"
-}
-
-# Function to display script usage.
-usage() {
-    info "Usage: $0 <input_video_file> <target_size_mb>"
-    echo "  <input_video_file>: Path to the video file you want to compress."
-    echo "  <target_size_mb>: Maximum target size for the output video in Megabytes (MB)."
-    echo ""
-    info "Example: $0 my_original_video.mp4 50"
-    exit 1
-}
-
-# --- Argument Parsing ---
-# Check if the correct number of arguments is provided.
-if [ "$#" -ne 2 ]; then
-    usage
-fi
-
-INPUT_FILE="$1"
-TARGET_SIZE_MB="$2"
-
-# Set OUTPUT_FILE to INPUT_FILE appended by _${TARGET_SIZE_MB}MB before the extension
-INPUT_BASENAME="${INPUT_FILE%.*}"
-INPUT_EXT="${INPUT_FILE##*.}"
-OUTPUT_FILE="${INPUT_BASENAME}_${TARGET_SIZE_MB}MB.${INPUT_EXT}"
-
-# Convert target size from MB to KB
-TARGET_SIZE_KB=$(echo "scale=2; $TARGET_SIZE_MB * 1024" | bc)
-
-# --- Prerequisite Checks ---
-
-# Check if ffmpeg is installed.
-if ! command -v ffmpeg &>/dev/null; then
-    error "'ffmpeg' is not installed. Please install it to use this script."
-    info "  On Ubuntu/Debian: sudo apt update && sudo apt install ffmpeg"
-    exit 1
-fi
-
-# Check if ffprobe (part of ffmpeg) is installed.
-if ! command -v ffprobe &>/dev/null; then
-    error "'ffprobe' is not installed. It usually comes with ffmpeg. Please check your ffmpeg installation."
-    exit 1
-fi
-
-# Check if bc (arbitrary precision calculator) is installed.
-if ! command -v bc &>/dev/null; then
-    error "'bc' (arbitrary precision calculator) is not installed. Please install it."
-    info "  On Ubuntu/Debian: sudo apt update && sudo apt install bc"
-    exit 1
-fi
-
-# Check if the input file exists.
-if [ ! -f "$INPUT_FILE" ]; then
-    error "Input file '$INPUT_FILE' not found."
-    exit 1
-fi
-
-# Check for NVIDIA NVENC encoder availability.
-ENCODER=""
-if ffmpeg -encoders 2>&1 | grep -q "hevc_nvenc"; then
-    ENCODER="hevc_nvenc"
-    info "Detected NVIDIA HEVC (NVENC) encoder: '$ENCODER'."
-elif ffmpeg -encoders 2>&1 | grep -q "h264_nvenc"; then
-    ENCODER="h264_nvenc"
-    info "Detected NVIDIA H.264 (NVENC) encoder: '$ENCODER'."
+if [[ -t 1 && -t 2 && -z ${NO_COLOR:-} ]]; then
+    RED=$'\e[0;31m' GREEN=$'\e[0;32m' YELLOW=$'\e[1;33m' CYAN=$'\e[0;36m'
+    MAGENTA=$'\e[0;35m' DIM=$'\e[2m' BOLD=$'\e[1m' RESET=$'\e[0m'
 else
-    error "NVIDIA NVENC (h264_nvenc or hevc_nvenc) encoder not found in ffmpeg."
-    info "Please ensure you have NVIDIA drivers and a version of ffmpeg compiled with NVENC support."
-    info "  You might need to install 'nvidia-cuda-toolkit' or a specific ffmpeg build."
-    exit 1
+    RED='' GREEN='' YELLOW='' CYAN='' MAGENTA='' DIM='' BOLD='' RESET=''
 fi
+IS_TTY=false
+[[ -t 2 ]] && IS_TTY=true
 
-# Check if ffpb (ffmpeg progress bar wrapper) is installed.
-if ! command -v ffpb &>/dev/null; then
-    warn "'ffpb' is not installed. Falling back to plain ffmpeg."
-    FFMPEG_CMD="ffmpeg"
-else
-    FFMPEG_CMD="ffpb"
-fi
+info()  { printf '%s[INFO]%s %s\n' "$CYAN" "$RESET" "$*" >&2; }
+warn()  { printf '%s[WARN]%s %s\n' "$YELLOW" "$RESET" "$*" >&2; }
+error() { printf '%s[ERROR]%s %s\n' "$RED" "$RESET" "$*" >&2; }
+die()   { error "$@"; exit 1; }
 
-# --- Get Original File Information ---
+# Floating point via awk; result printed with the given format.
+calc() { awk -v f="$1" "BEGIN { printf f, ($2) }"; }
+mb()   { calc '%.2f' "$1 / 1048576"; }   # bytes -> MB string
 
-# Get original file size in bytes.
-ORIGINAL_SIZE_BYTES=$(stat -c%s "$INPUT_FILE")
-# Convert original size to KB using 'bc' for floating-point precision.
-ORIGINAL_SIZE_KB=$(echo "scale=2; $ORIGINAL_SIZE_BYTES / (1024)" | bc)
-ORIGINAL_SIZE_MB=$(echo "scale=2; $ORIGINAL_SIZE_BYTES / (1024 * 1024)" | bc)
-
-echo -e "${BOLD}${CYAN}--- Video Compression Details ---${RESET}"
-echo "Input file:        '$INPUT_FILE'"
-echo "Output file:       '$OUTPUT_FILE'"
-echo "Original size:     ${ORIGINAL_SIZE_MB} MB"
-echo "Target max size:   ${TARGET_SIZE_MB} MB"
-
-# Get video duration in seconds.
-# Using cut to get integer seconds for bitrate calculation simplicity.
-DURATION_SECONDS=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$INPUT_FILE" | cut -d'.' -f1)
-
-# Check if duration was successfully retrieved and is not zero.
-if [ -z "$DURATION_SECONDS" ] || [ "$DURATION_SECONDS" -eq 0 ]; then
-    error "Could not determine video duration or duration is zero. Cannot calculate bitrate."
-    exit 1
-fi
-info "Video duration:    ${DURATION_SECONDS} seconds"
-
-# --- Calculate Non-Video Streams Size ---
-VIDEO_STREAM_SIZE_KB=$(ffmpeg -i "$INPUT_FILE" -map 0 -c copy -f null - 2>&1 | grep -oP 'video:\K\d+')
-
-# Calculate target video size in kB
-# If there are non-video streams, subtract their sizes
-NON_VIDEO_STREAM_SIZE_KB=$(echo "scale=2; $ORIGINAL_SIZE_KB - $VIDEO_STREAM_SIZE_KB" | bc)
-VIDEO_TARGET_KB=$(echo "scale=2; $TARGET_SIZE_KB - $NON_VIDEO_STREAM_SIZE_KB" | bc)
-if (($(echo "$VIDEO_TARGET_KB < 0" | bc -l))); then
-    warn "Non-video streams size exceeds target size. Setting video target kB to minimum (1024 kB)."
-    VIDEO_TARGET_KB=1024
-fi
-
-# Calculate target bitrate in kbits/s
-TARGET_BITRATE_KBS=$(echo "scale=2; $VIDEO_TARGET_KB * 8 / $DURATION_SECONDS" | bc)
-
-# Ensure a reasonable minimum bitrate
-MIN_BITRATE_KBS=100
-IS_LOW_BITRATE=false
-if (($(echo "$TARGET_BITRATE_KBS < $MIN_BITRATE_KBS" | bc -l))); then
-    warn "Calculated bitrate (${TARGET_BITRATE_KBS} kbits/s) is very low. Setting to minimum of ${MIN_BITRATE_KBS} kbits/s."
-    TARGET_BITRATE_KBS="$MIN_BITRATE_KBS"
-    IS_LOW_BITRATE=true
-fi
-echo "Calculated video bitrate: ${TARGET_BITRATE_KBS} kbits/s"
-echo -e "${BOLD}${CYAN}---------------------------------${RESET}"
-highlight "Starting video compression. This may take some time..."
-
-# --- FFmpeg Compression Command ---
-# -hide_banner: Suppresses ffmpeg's startup banner.
-# -i "$INPUT_FILE": Specifies the input file.
-# -c:v "$ENCODER": Sets the video encoder to the detected NVIDIA NVENC encoder.
-# -b:v "${TARGET_BITRATE_KBS}k": Sets the target video bitrate. 'k' denotes kilobits.
-# -minrate, -maxrate, -bufsize: Sets the rate control parameters for the encoder. (In this case, constant bitrate.)
-# -c:a copy: Copies the audio stream directly without re-encoding.
-# -map 0: Maps all streams (video, audio, subtitles if present) from the input to the output.
-# -y: Overwrite output file if it already exists without asking.
-FFMPEG_RUN_CMD="$FFMPEG_CMD \
--hide_banner \
--i '$INPUT_FILE' \
--c:v '$ENCODER' \
--b:v '${TARGET_BITRATE_KBS}k' \
--minrate '${TARGET_BITRATE_KBS}k' \
--maxrate '${TARGET_BITRATE_KBS}k' \
--bufsize '${TARGET_BITRATE_KBS}k' \
--c:a copy \
--map 0 \
--y '$OUTPUT_FILE' \
-"
-echo "Running: $FFMPEG_RUN_CMD"
-if ! eval "$FFMPEG_RUN_CMD" 2>&1; then
-    error "FFmpeg compression failed."
-    rm -f "$OUTPUT_FILE"
-    # If input extension is not mkv, try again with mkv output
-    if [ "$INPUT_EXT" != "mkv" ]; then
-        MKV_OUTPUT_FILE="${OUTPUT_FILE%.*}.mkv"
-        echo "Retrying compression with mkv output: $MKV_OUTPUT_FILE"
-        FFMPEG_RUN_CMD="$FFMPEG_CMD \
-        -hide_banner \
-        -i '$INPUT_FILE' \
-        -c:v '$ENCODER' \
-        -b:v '${TARGET_BITRATE_KBS}k' \
-        -minrate '${TARGET_BITRATE_KBS}k' \
-        -maxrate '${TARGET_BITRATE_KBS}k' \
-        -bufsize '${TARGET_BITRATE_KBS}k' \
-        -c:a copy \
-        -map 0 \
-        -y '$MKV_OUTPUT_FILE' \
-        "
-        echo "Running: $FFMPEG_RUN_CMD"
-        if ! eval "$FFMPEG_RUN_CMD" 2>&1; then
-            error "FFmpeg compression failed again with mkv output."
-            rm -f "$MKV_OUTPUT_FILE"
-            exit 1
-        fi
-        OUTPUT_FILE="$MKV_OUTPUT_FILE"
+fmt_time() { # seconds -> m:ss or h:mm:ss
+    local s=$1
+    if ((s >= 3600)); then
+        printf '%d:%02d:%02d' $((s / 3600)) $((s % 3600 / 60)) $((s % 60))
     else
-        exit 1
+        printf '%d:%02d' $((s / 60)) $((s % 60))
     fi
+}
+
+usage() {
+    cat >&2 <<EOF
+${BOLD}nvenc-compress${RESET} $VERSION: compress a video to a maximum size with NVIDIA NVENC
+
+Usage: ${0##*/} [options] <input_video> <target_size_mb>
+
+Options:
+  -o FILE     Output file (default: <input>_<size>MB.<ext>; webm/avi/... become .mkv)
+  -c CODEC    Video codec: auto, av1, hevc, h264 (default: auto = best supported)
+  -a BITRATE  Re-encode audio at this bitrate (e.g. 96k, 128k) instead of copying
+  -n N        Maximum encode attempts to hit the size (default: 3)
+  -t PERCENT  Accepted undershoot below the target, in percent (default: 4)
+  -p PRESET   NVENC preset p1 (fastest) .. p7 (best) (default: p7)
+  -d          Decode on the CPU instead of the GPU
+  -f          Encode even if the input is already under the target
+  -y          Overwrite the output file if it exists
+  -h          Show this help
+
+Sizes are in MiB (1 MB = 1024 * 1024 bytes).
+Example: ${0##*/} -a 128k movie.mkv 50
+EOF
+    exit "${1:-1}"
+}
+
+# --- Arguments ----------------------------------------------------------------
+
+OUTPUT_FILE=''
+CODEC=auto
+AUDIO_BITRATE=''
+MAX_ATTEMPTS=3
+TOLERANCE_PCT=4
+PRESET=p7
+HW_DECODE=true
+FORCE=false
+OVERWRITE=false
+
+while getopts ':o:c:a:n:t:p:dfyh' opt; do
+    case $opt in
+        o) OUTPUT_FILE=$OPTARG ;;
+        c) CODEC=$OPTARG ;;
+        a) AUDIO_BITRATE=$OPTARG ;;
+        n) MAX_ATTEMPTS=$OPTARG ;;
+        t) TOLERANCE_PCT=$OPTARG ;;
+        p) PRESET=$OPTARG ;;
+        d) HW_DECODE=false ;;
+        f) FORCE=true ;;
+        y) OVERWRITE=true ;;
+        h) usage 0 ;;
+        :) error "Option -$OPTARG needs a value."; usage ;;
+        *) error "Unknown option: -$OPTARG"; usage ;;
+    esac
+done
+shift $((OPTIND - 1))
+(($# == 2)) || usage
+
+INPUT_FILE=$1
+TARGET_MB=$2
+
+is_number() { [[ $1 =~ ^[0-9]+([.][0-9]+)?$ ]]; }
+is_number "$TARGET_MB" && (($(calc '%d' "$TARGET_MB > 0"))) ||
+    die "Target size must be a positive number of MB, got '$TARGET_MB'."
+[[ $MAX_ATTEMPTS =~ ^[1-9][0-9]*$ ]] || die "-n must be a positive integer."
+is_number "$TOLERANCE_PCT" && (($(calc '%d' "$TOLERANCE_PCT < 50"))) ||
+    die "-t must be a number below 50."
+[[ $PRESET =~ ^p[1-7]$ ]] || die "-p must be one of p1 .. p7."
+[[ $CODEC =~ ^(auto|av1|hevc|h264)$ ]] || die "-c must be auto, av1, hevc or h264."
+if [[ -n $AUDIO_BITRATE ]]; then
+    [[ $AUDIO_BITRATE =~ ^[0-9]+[kK]?$ ]] || die "-a must look like 128k, got '$AUDIO_BITRATE'."
+    AUDIO_BPS=${AUDIO_BITRATE%[kK]}
+    [[ $AUDIO_BITRATE == *[kK] ]] && AUDIO_BPS=$((AUDIO_BPS * 1000))
 fi
 
-echo -e "${BOLD}${CYAN}---------------------------------${RESET}"
-highlight "Compression process completed."
+# --- Prerequisites ------------------------------------------------------------
 
-# --- Final File Size Feedback ---
-if [ -f "$OUTPUT_FILE" ]; then
-    FINAL_SIZE_BYTES=$(stat -c%s "$OUTPUT_FILE")
-    FINAL_SIZE_KB=$(echo "scale=2; $FINAL_SIZE_BYTES / (1024)" | bc)
-    FINAL_SIZE_MB=$(echo "scale=2; $FINAL_SIZE_BYTES / (1024 * 1024)" | bc)
+for tool in ffmpeg ffprobe awk; do
+    command -v "$tool" &>/dev/null || die "'$tool' is not installed (Ubuntu/Debian: sudo apt install ffmpeg)."
+done
+[[ -f $INPUT_FILE ]] || die "Input file '$INPUT_FILE' not found."
 
-    echo "Final compressed file: '$OUTPUT_FILE'"
-    echo "Final size:            ${FINAL_SIZE_MB} MB"
-    SIZE_DIFF=$(echo "scale=2; $FINAL_SIZE_KB - $TARGET_SIZE_KB" | bc)
-    SIZE_DIFF_MB=$(echo "scale=2; $SIZE_DIFF / (1024)" | bc)
-    echo "Target vs. Actual size difference: ${SIZE_DIFF_MB} MB"
+# Does this encoder actually open on this GPU? (Being compiled in is not enough.)
+encoder_works() {
+    ffmpeg -nostdin -v error -f lavfi -i color=black:s=256x256:d=0.1 \
+        -frames:v 1 -c:v "$1" -f null - &>/dev/null
+}
+
+if [[ $CODEC == auto ]]; then
+    candidates=(av1 hevc h264)
 else
-    error "Output file '$OUTPUT_FILE' was not created. Compression might have failed silently."
+    candidates=("$CODEC")
+fi
+ENCODER=''
+for c in "${candidates[@]}"; do
+    if encoder_works "${c}_nvenc"; then
+        ENCODER=${c}_nvenc
+        break
+    fi
+    [[ $CODEC != auto ]] && die "Encoder '${c}_nvenc' does not work on this system (ffmpeg build, driver or GPU)."
+done
+[[ -n $ENCODER ]] || die "No working NVENC encoder found. Check the NVIDIA driver and that ffmpeg is built with NVENC."
+
+# --- Input analysis -----------------------------------------------------------
+
+probe() { ffprobe -v error "$@" -of default=noprint_wrappers=1:nokey=1 "$INPUT_FILE"; }
+
+# Duration in milliseconds: format duration, falling back to the first video stream.
+duration=$(probe -show_entries format=duration)
+[[ $duration =~ ^[0-9.]+$ ]] || duration=$(probe -select_streams V:0 -show_entries stream=duration)
+[[ $duration =~ ^[0-9.]+$ ]] || die "Could not determine the duration of '$INPUT_FILE'."
+DURATION_MS=$(calc '%.0f' "$duration * 1000")
+((DURATION_MS > 0)) || die "The video duration is zero."
+
+# Primary video stream: the first video stream that is not cover art.
+# VIDEO_ORD is its position among video streams, i.e. its output specifier v:N.
+VIDEO_IDX='' VIDEO_ORD=0 ord=0
+while IFS=, read -r idx attached; do
+    if [[ $attached == 0 ]]; then
+        VIDEO_IDX=$idx VIDEO_ORD=$ord
+        break
+    fi
+    ((ord++))
+done < <(ffprobe -v error -select_streams v -show_entries stream=index:stream_disposition=attached_pic \
+    -of csv=p=0 "$INPUT_FILE")
+[[ -n $VIDEO_IDX ]] || die "'$INPUT_FILE' has no video stream."
+
+read -r SRC_CODEC SRC_PIX_FMT SRC_W SRC_H SRC_FPS < <(
+    ffprobe -v error -select_streams "$VIDEO_IDX" \
+        -show_entries stream=codec_name,pix_fmt,width,height,avg_frame_rate \
+        -of default=noprint_wrappers=1 "$INPUT_FILE" |
+        awk -F= '{v[$1]=$2} END {print v["codec_name"], v["pix_fmt"], v["width"], v["height"], v["avg_frame_rate"]}'
+)
+# Expected frame count, for the progress bar: ffmpeg's out_time stalls on
+# streams that end early (subtitles, cover art), the frame counter does not.
+TOTAL_FRAMES=0
+if [[ $SRC_FPS =~ ^([0-9]+)/([1-9][0-9]*)$ ]]; then
+    TOTAL_FRAMES=$(calc '%.0f' "$DURATION_MS / 1000 * ${BASH_REMATCH[1]} / ${BASH_REMATCH[2]}")
+fi
+AUDIO_COUNT=$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$INPUT_FILE" | wc -l)
+
+# Sum of the packet sizes ffmpeg reports for a stream copy of the given maps.
+stream_bytes() { # file, map arguments...
+    local file=$1
+    shift
+    ffmpeg -nostdin -hide_banner -i "$file" "$@" -c copy -f null - 2>&1 |
+        grep -oP '(video|audio|subtitle|other streams):\s*\K[0-9]+(?=\s*[kK]i?B)' |
+        awk '{ s += $1 } END { printf "%.0f", s * 1024 }'
+}
+
+# --- Output settings ----------------------------------------------------------
+
+input_base=${INPUT_FILE%.*}
+input_ext=${INPUT_FILE##*.}
+[[ $input_base == "$INPUT_FILE" || $input_ext == */* ]] && input_ext=''   # no extension
+input_ext=${input_ext,,}
+if [[ -z $OUTPUT_FILE ]]; then
+    case $input_ext in
+        mp4 | m4v | mov | mkv) out_ext=$input_ext ;;
+        *) out_ext=mkv ;;   # webm, avi, flv, wmv...: cannot hold the NVENC codecs well
+    esac
+    OUTPUT_FILE="${input_base}_${TARGET_MB}MB.${out_ext}"
+fi
+out_ext=${OUTPUT_FILE##*.}
+out_ext=${out_ext,,}
+
+[[ $(realpath -m -- "$OUTPUT_FILE") == "$(realpath -- "$INPUT_FILE")" ]] &&
+    die "The output file would overwrite the input file."
+if [[ -e $OUTPUT_FILE ]] && ! $OVERWRITE; then
+    die "Output '$OUTPUT_FILE' exists. Use -y to overwrite or -o to choose another name."
+fi
+[[ -w $(dirname -- "$OUTPUT_FILE") ]] || die "Cannot write to the output directory '$(dirname -- "$OUTPUT_FILE")'."
+
+audio_codec_for() { # container extension -> audio encoder
+    case $1 in
+        mp4 | m4v | mov) echo aac ;;
+        *) if ffmpeg -hide_banner -encoders 2>/dev/null | grep ' libopus ' >/dev/null; then echo libopus; else echo aac; fi ;;
+    esac
+}
+
+# Pixel format: NVENC on most GPUs cannot do 10-bit H.264 or 4:2:2.
+if [[ $SRC_PIX_FMT =~ (p10|p12|p16) && $ENCODER != h264_nvenc ]]; then
+    PIX_FMT=p010le
+else
+    PIX_FMT=yuv420p
+fi
+[[ $SRC_PIX_FMT =~ (p10|p12|p16) && $ENCODER == h264_nvenc ]] &&
+    warn "10-bit source with H.264: converting to 8-bit."
+
+TARGET_BYTES=$(calc '%.0f' "$TARGET_MB * 1048576")
+ORIGINAL_BYTES=$(stat -c%s -- "$INPUT_FILE")
+LOWER_BYTES=$(calc '%.0f' "$TARGET_BYTES * (1 - $TOLERANCE_PCT / 100)")
+# Aim a little below the target, inside the accepted band.
+AIM_BYTES=$(calc '%.0f' "$TARGET_BYTES * (1 - 0.4 * $TOLERANCE_PCT / 100)")
+
+printf '%s--- nvenc-compress %s ---%s\n' "$BOLD$CYAN" "$VERSION" "$RESET" >&2
+printf '  Input:     %s\n' "$INPUT_FILE" >&2
+printf '  Output:    %s\n' "$OUTPUT_FILE" >&2
+printf '  Video:     %s %sx%s %s, %s\n' "$SRC_CODEC" "$SRC_W" "$SRC_H" "$SRC_PIX_FMT" \
+    "$(fmt_time $((DURATION_MS / 1000)))" >&2
+printf '  Encoder:   %s (preset %s, %s)\n' "$ENCODER" "$PRESET" \
+    "$($HW_DECODE && echo 'GPU decode' || echo 'CPU decode')" >&2
+printf '  Size:      %s MB -> max %s MB (accepting %s-%s MB)\n' "$(mb "$ORIGINAL_BYTES")" "$TARGET_MB" \
+    "$(mb "$LOWER_BYTES")" "$(mb "$TARGET_BYTES")" >&2
+
+if ((ORIGINAL_BYTES <= TARGET_BYTES)) && ! $FORCE; then
+    info "The input is already under the target size. Nothing to do (use -f to encode anyway)."
+    exit 0
+fi
+
+# Estimate what everything except the encoded video stream will take.
+info "Measuring the other streams..."
+other_maps=(-map 0 -map "-0:$VIDEO_IDX" -map -0:d?)
+[[ -n $AUDIO_BITRATE ]] && other_maps+=(-map -0:a?)
+OTHER_BYTES=$(stream_bytes "$INPUT_FILE" "${other_maps[@]}")
+if [[ -n $AUDIO_BITRATE ]]; then
+    OTHER_BYTES=$(calc '%.0f' "$OTHER_BYTES + $AUDIO_COUNT * $AUDIO_BPS / 8 * $DURATION_MS / 1000")
+fi
+# Container overhead guess (the encode loop measures the real one).
+FIXED_BYTES=$(calc '%.0f' "$OTHER_BYTES * 1.01 + 65536")
+info "Other streams: $(mb "$OTHER_BYTES") MB"
+
+VIDEO_BUDGET=$((AIM_BYTES - FIXED_BYTES))
+MIN_VIDEO_BPS=50000
+if ((VIDEO_BUDGET * 8000 / DURATION_MS < MIN_VIDEO_BPS)); then
+    error "The other streams ($(mb "$OTHER_BYTES") MB) leave too little room for the video at ${TARGET_MB} MB."
+    if [[ -z $AUDIO_BITRATE && $AUDIO_COUNT -gt 0 ]]; then
+        info "Try re-encoding the audio, e.g.: ${0##*/} -a 96k ..."
+    else
+        info "Choose a larger target size."
+    fi
     exit 1
 fi
+# NVENC VBR tends to overshoot the requested bitrate by a few percent, so the
+# first attempt asks for a bit less; later attempts use measured sizes instead.
+FIRST_OVERSHOOT=1.05
+BITRATE=$(calc '%.0f' "$VIDEO_BUDGET * 8000 / $DURATION_MS / $FIRST_OVERSHOOT")   # bits per second
 
-echo -e "${BOLD}${GREEN}--- Script Finished ---${RESET}"
+# --- Progress bar -------------------------------------------------------------
+
+term_cols() {
+    local size
+    size=$(stty size 2>/dev/null </dev/tty)
+    size=${size#* }
+    if [[ $size =~ ^[0-9]+$ ]] && ((size > 0)); then
+        echo "$size"
+    else
+        echo "${COLUMNS:-80}"
+    fi
+}
+
+repeat() { # char count
+    local s
+    printf -v s '%*s' "$2" ''
+    printf '%s' "${s// /$1}"
+}
+
+PARTIAL_BLOCKS=('' '▏' '▎' '▍' '▌' '▋' '▊' '▉')
+
+# Reads ffmpeg "-progress" key=value lines from stdin. On a terminal it draws
+# one updating line; otherwise it prints a line every 10%.
+progress_bar() { # label
+    local label=$1 key value
+    local out_ms=0 frames=0 fps='' speed='' pm=0 last_decile=0 start now elapsed_us eta
+    local cols=80 width filled part eighths bar pct_str eta_str stats tail_plain
+    start=${EPOCHREALTIME//[.,]/}
+    $IS_TTY && cols=$(term_cols)
+    while IFS='=' read -r key value; do
+        case $key in
+            out_time_us) [[ $value =~ ^[0-9]+$ ]] && out_ms=$((value / 1000)) ;;
+            frame) [[ $value =~ ^[0-9]+$ ]] && frames=$value ;;
+            fps) fps=${value%%.*} ;;
+            speed) speed=${value// /} ;;
+            progress) ;;
+            *) continue ;;
+        esac
+        [[ $key == progress ]] || continue
+
+        # Progress in per mille, from time or frames, whichever is further:
+        # out_time stalls on streams that end early, frames can miss on VFR.
+        pm=$((out_ms * 1000 / DURATION_MS))
+        if ((TOTAL_FRAMES > 0 && frames * 1000 / TOTAL_FRAMES > pm)); then
+            pm=$((frames * 1000 / TOTAL_FRAMES))
+        fi
+        ((pm > 999)) && pm=999
+        [[ $value == end ]] && pm=1000
+        now=${EPOCHREALTIME//[.,]/}
+        elapsed_us=$((now - start))
+
+        if ! $IS_TTY; then
+            if ((pm / 100 > last_decile)); then
+                last_decile=$((pm / 100))
+                printf '%s %3d%%  (%s elapsed)\n' "$label" $((last_decile * 10)) \
+                    "$(fmt_time $((elapsed_us / 1000000)))" >&2
+            fi
+            continue
+        fi
+
+        pct_str=$(printf '%3d.%d%%' $((pm / 10)) $((pm % 10)))
+        if ((pm == 1000)); then
+            eta_str="done in $(fmt_time $((elapsed_us / 1000000)))"
+        elif ((pm > 5)); then
+            eta=$((elapsed_us * (1000 - pm) / pm / 1000000))
+            eta_str="ETA $(fmt_time "$eta")"
+        else
+            eta_str='ETA --:--'
+        fi
+        [[ $speed == N/A ]] && speed=''
+        stats=''
+        [[ $fps =~ ^[0-9]+$ ]] && ((fps > 0)) && stats+="$fps fps  "
+        [[ -n $speed ]] && stats+="$speed  "
+
+        # Size the bar to the terminal, from the visible text around it.
+        tail_plain=" $pct_str  $stats$eta_str"
+        width=$((cols - ${#label} - ${#tail_plain} - 3))
+        ((width > 50)) && width=50
+        if ((width < 10)); then # very narrow terminal: text only
+            printf '\r\e[K%s%s' "$label" "$tail_plain" >&2
+            continue
+        fi
+        eighths=$((pm * width * 8 / 1000))
+        filled=$((eighths / 8))
+        part=$((eighths % 8))
+        bar="$(repeat '█' "$filled")${PARTIAL_BLOCKS[part]}"
+        bar+=$(repeat ' ' $((width - filled - (part > 0 ? 1 : 0))))
+
+        printf '\r\e[K%s%s%s ▕%s%s%s▏ %s%s%s  %s%s%s%s' \
+            "$BOLD" "$label" "$RESET" "$CYAN" "$bar" "$RESET" "$BOLD" "$pct_str" "$RESET" \
+            "$DIM" "$stats" "$eta_str" "$RESET" >&2
+    done
+    $IS_TTY && printf '\n' >&2
+}
+
+# --- Encoding -----------------------------------------------------------------
+
+TMP_FILES=()
+ERR_LOG=$(mktemp)
+cleanup() {
+    local f
+    for f in "${TMP_FILES[@]}"; do [[ -e $f ]] && rm -f -- "$f"; done
+    rm -f -- "$ERR_LOG"
+    $IS_TTY && printf '\e[?25h' >&2   # show the cursor again
+}
+trap cleanup EXIT
+trap 'printf "\n" >&2; error "Interrupted."; exit 130' INT TERM
+
+encode() { # bitrate_bps output_file label
+    local bps=$1 out=$2 label=$3 ext=${2##*.}
+    ext=${ext,,}
+    local kbps=$(((bps + 500) / 1000))
+    local cmd=(ffmpeg -nostdin -hide_banner -loglevel error -y)
+    $HW_DECODE && cmd+=(-hwaccel cuda)
+    cmd+=(-i "$INPUT_FILE" -map 0 -map -0:d? -c copy
+        "-c:v:$VIDEO_ORD" "$ENCODER" -preset "$PRESET" -tune hq
+        -rc vbr -multipass fullres -rc-lookahead 32 -spatial-aq 1
+        "-b:v:$VIDEO_ORD" "${kbps}k" "-maxrate:v:$VIDEO_ORD" "$((kbps * 2))k"
+        "-bufsize:v:$VIDEO_ORD" "$((kbps * 4))k"
+        "-pix_fmt:v:$VIDEO_ORD" "$PIX_FMT")
+    [[ $ENCODER != av1_nvenc ]] && cmd+=(-temporal-aq 1)
+    if [[ -n $AUDIO_BITRATE ]]; then
+        cmd+=(-c:a "$(audio_codec_for "$ext")" -b:a "$AUDIO_BITRATE")
+    fi
+    case $ext in
+        mp4 | m4v | mov)
+            cmd+=(-movflags +faststart)
+            [[ $ENCODER == hevc_nvenc ]] && cmd+=("-tag:v:$VIDEO_ORD" hvc1)
+            ;;
+    esac
+    cmd+=(-stats_period 0.5 -progress pipe:1 -nostats -- "$out")
+
+    printf '%s%s%s\n' "$DIM" "$(printf '%q ' "${cmd[@]}")" "$RESET" >&2
+    $IS_TTY && printf '\e[?25l' >&2   # hide the cursor while drawing
+    "${cmd[@]}" 2>"$ERR_LOG" | progress_bar "$label"
+    local rc=${PIPESTATUS[0]}
+    $IS_TTY && printf '\e[?25h' >&2
+    if ((rc != 0)); then
+        error "ffmpeg failed (exit code $rc):"
+        tail -n 15 "$ERR_LOG" | sed 's/^/    /' >&2
+        rm -f -- "$out"
+        return 1
+    fi
+}
+
+out_dir=$(dirname -- "$OUTPUT_FILE")
+out_name=$(basename -- "$OUTPUT_FILE")
+tmp_path() { printf '%s/.%s.attempt%d.%s' "$out_dir" "${out_name%.*}" "$1" "${OUTPUT_FILE##*.}"; }
+
+# Encode history, for the secant step.
+HIST_BPS=()
+HIST_VIDEO=()
+BEST_FILE='' BEST_SIZE=0             # largest result under the target
+SMALLEST_FILE='' SMALLEST_SIZE=0     # fallback if every attempt is too large
+START_TIME=$SECONDS
+attempt=1
+mkv_fallback_done=false
+
+while ((attempt <= MAX_ATTEMPTS)); do
+    tmp=$(tmp_path "$attempt")
+    TMP_FILES+=("$tmp")
+    printf '\n%sAttempt %d/%d:%s video bitrate %s kbit/s\n' "$BOLD$MAGENTA" "$attempt" "$MAX_ATTEMPTS" \
+        "$RESET" "$(((BITRATE + 500) / 1000))" >&2
+
+    if ! encode "$BITRATE" "$tmp" "  [$attempt/$MAX_ATTEMPTS]"; then
+        # A container that cannot hold one of the copied streams: switch to MKV once.
+        if [[ $out_ext != mkv ]] && ! $mkv_fallback_done; then
+            mkv_fallback_done=true
+            OUTPUT_FILE="${OUTPUT_FILE%.*}.mkv"
+            out_ext=mkv
+            out_name=$(basename -- "$OUTPUT_FILE")
+            if [[ -e $OUTPUT_FILE ]] && ! $OVERWRITE; then
+                die "Fallback output '$OUTPUT_FILE' exists. Use -y to overwrite."
+            fi
+            warn "Retrying with MKV output: $OUTPUT_FILE"
+            continue
+        fi
+        die "Encoding failed."
+    fi
+
+    total=$(stat -c%s -- "$tmp")
+    video=$(stream_bytes "$tmp" -map "0:v:$VIDEO_ORD")
+    ((video > 0)) || video=$total
+    fixed=$((total - video))
+    HIST_BPS+=("$BITRATE")
+    HIST_VIDEO+=("$video")
+
+    if ((total <= TARGET_BYTES)); then
+        verdict="${GREEN}under target${RESET}"
+        if ((total > BEST_SIZE)); then
+            BEST_FILE=$tmp BEST_SIZE=$total
+        fi
+    else
+        verdict="${RED}$(calc '%.1f' "($total - $TARGET_BYTES) * 100 / $TARGET_BYTES")% over target${RESET}"
+    fi
+    if [[ -z $SMALLEST_FILE ]] || ((total < SMALLEST_SIZE)); then
+        SMALLEST_FILE=$tmp SMALLEST_SIZE=$total
+    fi
+    printf '  Result: %s MB (video %s MB + other %s MB), %s\n' "$(mb "$total")" "$(mb "$video")" \
+        "$(mb "$fixed")" "$verdict" >&2
+
+    if ((total <= TARGET_BYTES && total >= LOWER_BYTES)); then
+        break
+    fi
+    if ((attempt == MAX_ATTEMPTS)); then
+        break
+    fi
+
+    # Next bitrate: the video size that would land the file on AIM_BYTES,
+    # given the overhead the encode really produced.
+    want=$((AIM_BYTES - fixed))
+    n=${#HIST_BPS[@]}
+    if ((n >= 2 && HIST_VIDEO[n - 1] != HIST_VIDEO[n - 2])); then
+        # Secant through the last two (bitrate, video size) points.
+        next=$(calc '%.0f' "${HIST_BPS[n - 1]} + ($want - ${HIST_VIDEO[n - 1]}) * \
+            (${HIST_BPS[n - 1]} - ${HIST_BPS[n - 2]}) / (${HIST_VIDEO[n - 1]} - ${HIST_VIDEO[n - 2]})")
+    else
+        next=0
+    fi
+    # Fall back to a proportional step when the secant is unusable.
+    proportional=$(calc '%.0f' "$BITRATE * $want / $video")
+    if ((next <= 0 || next > 2 * proportional || 2 * next < proportional)); then
+        next=$proportional
+    fi
+    if ((next < MIN_VIDEO_BPS)); then
+        warn "The needed bitrate is below $((MIN_VIDEO_BPS / 1000)) kbit/s; stopping."
+        break
+    fi
+    if (($(calc '%d' "($next - $BITRATE) / $BITRATE < 0.005 && ($BITRATE - $next) / $BITRATE < 0.005"))); then
+        info "The bitrate would change by less than 0.5%; stopping."
+        break
+    fi
+    BITRATE=$next
+    ((attempt++))
+done
+
+# --- Result -------------------------------------------------------------------
+
+status=0
+if [[ -n $BEST_FILE ]]; then
+    final=$BEST_FILE final_size=$BEST_SIZE
+else
+    final=$SMALLEST_FILE final_size=$SMALLEST_SIZE
+    status=2
+fi
+mv -f -- "$final" "$OUTPUT_FILE" || die "Could not move the result to '$OUTPUT_FILE'."
+
+elapsed=$((SECONDS - START_TIME))
+printf '\n%s--- Done in %s ---%s\n' "$BOLD$CYAN" "$(fmt_time "$elapsed")" "$RESET" >&2
+printf '  Output:    %s\n' "$OUTPUT_FILE" >&2
+printf '  Size:      %s MB of max %s MB (%s%% of the original)\n' "$(mb "$final_size")" "$TARGET_MB" \
+    "$(calc '%.1f' "$final_size * 100 / $ORIGINAL_BYTES")" >&2
+if ((status == 2)); then
+    warn "Every attempt was over the target; kept the smallest one. Try a larger -n, or -a to shrink the audio."
+elif ((final_size < LOWER_BYTES)); then
+    warn "The result is more than ${TOLERANCE_PCT}% under the target (try a larger -n)."
+fi
+exit "$status"
