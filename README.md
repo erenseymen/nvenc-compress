@@ -5,7 +5,7 @@ hardware encoding. Only the main video stream is re-encoded; audio, subtitles,
 cover art and other streams are copied (or the audio is re-encoded with `-a`).
 
 ## Features
-- Hits a size limit: the result is under the target and, by default, within 4% of it
+- Hits a size limit: the result is under the target and, by default, within 8% of it
 - Picks the best working NVENC encoder (AV1, HEVC, H.264) by test-encoding on your GPU
 - Multipass VBR with spatial/temporal AQ, preset p7 and GPU decoding
 - Built-in progress bar with percentage, fps, speed and ETA (no `ffpb` needed)
@@ -46,7 +46,7 @@ chmod +x nvenc-compress
 | `-c CODEC`   | `auto` (default), `av1`, `hevc` or `h264`                               |
 | `-a BITRATE` | Re-encode audio at this bitrate (e.g. `96k`): AAC in MP4/MOV, Opus otherwise |
 | `-n N`       | Maximum encode attempts (default 3)                                     |
-| `-t PERCENT` | Accepted undershoot below the target (default 4)                        |
+| `-t PERCENT` | Accepted undershoot below the target (default 8)                        |
 | `-p PRESET`  | NVENC preset `p1` (fastest) to `p7` (best, default)                     |
 | `-d`         | Decode on the CPU instead of the GPU                                    |
 | `-f`         | Encode even if the input is already under the target                    |

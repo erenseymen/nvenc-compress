@@ -56,7 +56,7 @@ Options:
   -c CODEC    Video codec: auto, av1, hevc, h264 (default: auto = best supported)
   -a BITRATE  Re-encode audio at this bitrate (e.g. 96k, 128k) instead of copying
   -n N        Maximum encode attempts to hit the size (default: 3)
-  -t PERCENT  Accepted undershoot below the target, in percent (default: 4)
+  -t PERCENT  Accepted undershoot below the target, in percent (default: 8)
   -p PRESET   NVENC preset p1 (fastest) .. p7 (best) (default: p7)
   -d          Decode on the CPU instead of the GPU
   -f          Encode even if the input is already under the target
@@ -76,7 +76,7 @@ OUTPUT_FILE=''
 CODEC=auto
 AUDIO_BITRATE=''
 MAX_ATTEMPTS=3
-TOLERANCE_PCT=4
+TOLERANCE_PCT=8
 PRESET=p7
 HW_DECODE=true
 FORCE=false
